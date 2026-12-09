@@ -117,7 +117,7 @@ class LiveSpoofPredictor:
         ex2 = min(w, int(x2 + expand_lr * bw))
         ey2 = min(h, int(y2 + expand_bottom * bh))
 
-        cropped = img[ey1:ey2, ex1:ex2]
+        cropped = rotated_img[ey1:ey2, ex1:ex2]
 
         # Resize for CDCN
         cropped = cv2.resize(cropped, (256, 256))
