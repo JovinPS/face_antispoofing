@@ -2,7 +2,7 @@
 
 A depth-supervised face presentation attack detection (PAD) system that classifies a face image as **live** or **spoof** (printed photo, screen replay, etc.). It is built on the CDCN architecture from *Searching Central Difference Convolutional Networks for Face Anti-Spoofing* (Yu et al., CVPR 2020) and was developed for customer-verification workflows.
 
-> **Result:** ACER of **~6%** after pre-training on public benchmarks and fine-tuning on a domain-specific dataset. See [Results](#results) for the evaluation protocol.
+> **Result:** ACER of **6.6%** after pre-training on public benchmarks and fine-tuning on a domain-specific dataset. See [Results](#results) for the evaluation protocol.
 
 ---
 
@@ -30,7 +30,7 @@ Key features:
 - **Depth-supervised CDCN** that learns fine-grained texture and gradient cues which distinguish real skin from print or screen artifacts.
 - **Single-frame inference**: one RGB image in, a liveness score and a LIVE/SPOOF label out.
 - **Robust preprocessing**: face detection with automatic handling of rotated images (0/90/180/270 degrees), largest-face selection, margin-expanded cropping.
-- **Batch pipeline** for scoring stored customer images and logging results with retry handling.
+- **Batch inference script** that scores a folder of images and exports the results to CSV, with resume support, per-image retries and logging.
 
 ## How It Works
 
@@ -72,7 +72,7 @@ The **mean of the predicted depth map** is the liveness score. Live faces produc
 |------|-------------|
 | `CDCNs.py` | Model definitions: central difference convolution layer (`Conv2d_cd`) and the CDCN / CDCN++ architectures. Adapted from the official implementation by Zitong Yu. |
 | `cdcn_predict.py` | Inference module. `LiveSpoofPredictor` wraps face detection, cropping, preprocessing, model loading and scoring behind a single `predict()` call. |
-| `pipeline.py` | Batch inference job. Fetches stored customer images from a database, decodes them, runs liveness detection, and writes results to an audit/log table, with batched inserts and automatic retries. |
+| `batch_inference.py` | Command-line batch inference script. Scans a folder of images, runs liveness detection on each, and writes filename, status, score, label to a CSV. Resumable (skips images already in the CSV), with per-image retries and logging. |
 
 ## Installation
 
@@ -83,14 +83,12 @@ cd <repo-name>
 python -m venv venv
 source venv/bin/activate          # Windows: venv\Scripts\activate
 
-pip install torch torchvision opencv-python pillow numpy insightface onnxruntime scikit-learn
-# Only needed for pipeline.py:
-pip install cx_Oracle requests
+pip install -r requirements.txt
 ```
 
-Requirements: Python 3.8+, PyTorch. A GPU is optional; inference runs on CPU.
+Requirements: Python 3.8+ and PyTorch. A GPU is optional; inference runs on CPU.
 
-> **Model weights:** The fine-tuned checkpoint was trained on proprietary data and is **not** included in this repository. To reproduce, train your own using the official training script and the public datasets listed below.
+> **Model weights:** The fine-tuned checkpoint was trained on proprietary data and is **not** included in this repository. To reproduce the results, train your own model with the official training script and the public datasets listed below.
 
 ## Usage
 
@@ -109,11 +107,12 @@ detector = app.models["detection"]
 predictor = LiveSpoofPredictor(detector, checkpoint_path="path/to/checkpoint.pth")
 
 img = cv2.imread("test.jpg")                       # BGR image
-result = predictor.predict(img, threshold=0.11, return_map=True)
 
-print(result["Status"])                            # "success" | "No face detected" | "No image found"
-print(result["prediction"]["score"])               # mean depth (liveness score)
-print(result["prediction"]["label"])               # "LIVE" or "SPOOF"
+result = predictor.predict(img, threshold=THRESHOLD)
+if result["Status"] == "success":
+    print(result["prediction"]["score"], result["prediction"]["label"])
+else:
+    print(result["Status"])
 ```
 
 **Return values of `predict()`**
@@ -126,9 +125,18 @@ print(result["prediction"]["label"])               # "LIVE" or "SPOOF"
 | `prediction.depth_map` | 1×32×32 tensor (only if `return_map=True`) |
 | `aligned_embed` | The cropped face as a NumPy array |
 
-### Batch pipeline
+### Batch inference
 
-`pipeline.py` is a scheduled job: it selects the previous day's verified customer images, scores each one, and inserts the outcome (`Success`, `Image not live`, `No face detected`, ...) into a log table for manual review. It processes rows in batches, commits per batch, and retries the whole job up to 6 times on database errors. Configure database credentials, model paths and the threshold through environment variables or a config file, never in source.
+```bash
+python batch_inference.py \
+  --input-dir data/images \
+  --output-csv results.csv \
+  --checkpoint path/to/checkpoint.pth \
+  --model-root path/to/insightface/models \
+  --threshold <your-threshold>
+```
+
+Results are written to a CSV with one row per image (`filename`, `status`, `score`, `label`). Re-running the command skips images that were already processed.
 
 ## Training Details
 
@@ -139,6 +147,7 @@ print(result["prediction"]["label"])               # "LIVE" or "SPOOF"
 - **Stage 1, pre-training:** public benchmarks CASIA-FASD, OULU-NPU and SiW
 - **Stage 2, fine-tuning:** a domain-specific dataset collected from the target deployment environment (real capture conditions, devices and attack types) to close the domain gap
 - **Face preprocessing:** the same detector and crop-margin settings are used for training and inference, so the model never sees a distribution shift between the two
+- **Optimisation:** Adam optimiser, learning rate 1e-4, batch size 8, 70 epochs. The best checkpoint was selected on validation ACER (epoch 45 in the reported run).
 
 ## Threshold Selection
 
@@ -148,15 +157,15 @@ The classifier outputs a continuous score, and the decision threshold sets the t
 - **BPCER**: genuine users rejected as spoof (user friction)
 - **ACER** = (APCER + BPCER) / 2
 
-The threshold is chosen on a held-out **validation** set (never the test set) by sweeping the score and inspecting the ROC/DET curve, then fixed before final evaluation.
+The threshold and checkpoint were selected on the validation set (epoch 45(of 70), threshold 0.189 in the reported run), by comparing APCER and BPCER across thresholds.
 
 ## Results
 
 | Setting | APCER | BPCER | ACER |
 |---------|-------|-------|------|
-| Fine-tuned model on domain-specific test set | **6.19%** | **7.06%** | **6.62%** |
+| Fine-tuned model on validation set | **6.19%** | **7.06%** | **6.62%** |
 
-Fine-tuning data: 1,027 training images (583 live, 444 spoof) and 372 validation images (271 live, 101 spoof). Spoof samples cover printed photos, screen replays, cut and paste images. Metrics are reported on the validation set, which was also used for checkpoint and threshold selection, so results are in-domain and may be slightly optimistic.
+Fine-tuning data: 1,027 training images (583 live, 444 spoof) and 372 validation images (271 live, 101 spoof). Spoof samples cover printed photos, screen replays, cut-and-paste attacks. Metrics are reported on the validation set, which was also used for checkpoint and threshold selection, so results are in-domain and may be slightly optimistic.
 
 ## Limitations
 
